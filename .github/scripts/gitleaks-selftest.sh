@@ -18,7 +18,8 @@
 #     the end of package-lock.json (aws-access-token); upstream gitleaks skips
 #     these paths, and the mirror config must not
 # Then, in a separate tree, a fake key in a file with a PDF header must make
-# the scan refuse the tree (exit 3), because gitleaks skips such files.
+# the scan refuse the tree (exit 3), because gitleaks skips such files. The
+# file name contains "finding=" so a log filter can't hide the skip either.
 #
 # Both checks call gitleaks-scan.sh, the same script the publish step uses.
 set -euo pipefail
@@ -28,8 +29,8 @@ if [[ $# -ne 3 ]]; then
   exit 2
 fi
 
-gitleaks="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
-config="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
+gitleaks="$1"
+config="$2"
 snapshot="$3"
 
 rand() {
@@ -86,6 +87,9 @@ rc=$?
 set -e
 
 if [[ $rc -ne 1 ]]; then
+  # scan.err only holds gitleaks-scan.sh's own safe diagnostics. Exit 3 here
+  # usually means the release itself contains a file gitleaks cannot read.
+  cat "$work/scan.err" >&2
   echo "::error::gitleaks self-test: expected exit 1 (leaks found), got $rc" >&2
   exit 1
 fi
@@ -114,12 +118,13 @@ if [[ $ok -ne $expected ]]; then
 fi
 
 mkdir -p "$work/binary"
-printf '%%PDF-1.4\naws_access_key_id = %s\n' "AKIA$(rand 'A-Z2-7' 16)" >"$work/binary/doc.pdf"
+printf '%%PDF-1.4\naws_access_key_id = %s\n' "AKIA$(rand 'A-Z2-7' 16)" >"$work/binary/finding=doc.pdf"
 set +e
-"$scan" "$gitleaks" "$config" "$work/binary" "$work/binary-report.json" 2>/dev/null
+"$scan" "$gitleaks" "$config" "$work/binary" "$work/binary-report.json" 2>"$work/binary.err"
 rc=$?
 set -e
 if [[ $rc -ne 3 ]]; then
+  cat "$work/binary.err" >&2
   echo "::error::self-test: a file gitleaks cannot read was not refused (exit $rc, expected 3)" >&2
   exit 1
 fi

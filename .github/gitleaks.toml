@@ -16,8 +16,10 @@
 #      drops any secret that starts with "true", contains "false" or ends with
 #      "null". It is written as `(?i)^(?:true|false|null)$` here.
 # Do not use `[extend] useDefault = true`: it brings the path list back.
-# Known upstream exception kept as-is: the github-app-token and github-pat
-# rules skip `@octokit/auth-token/README.md`.
+# Upstream rule-level path allowlists are kept as-is (e.g. github-app-token
+# and github-pat for `@octokit/auth-token/README.md`). gitleaks logs such a
+# match as "skipping file", which gitleaks-scan.sh treats as an unscannable
+# file and refuses, so they cannot let a file through.
 #
 # To upgrade gitleaks (keep GITLEAKS_VERSION in publish-mirror.yml in step):
 #   1. Take config/gitleaks.toml from the new release tag.

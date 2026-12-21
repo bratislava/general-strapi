@@ -7,9 +7,9 @@
 #
 # The mirror never receives history, this repo's .github, .vscode, .env* files
 # (except .env.example), agent files (CLAUDE*.md, AGENTS*.md, .claude/) or
-# .conductor. A gitleaks scan
-# of the exact tree being published must pass first. See
-# .github/scripts/build-mirror-snapshot.sh for the filtering rules.
+# .conductor. A gitleaks scan of the exact tree being published must pass
+# first. See .github/scripts/build-mirror-snapshot.sh for the filtering rules
+# and .github/scripts/gitleaks-scan.sh for what the scan refuses.
 #
 # Runs independently of deploy.yml; it never gates a deployment.
 name: Publish public mirror
@@ -154,7 +154,7 @@ jobs:
           rc=$?
           set -e
           if [[ $rc -ne 0 ]]; then
-            echo "::error::gitleaks scan failed (exit $rc: 1 = possible secrets, 3 = unscannable files). Nothing was published."
+            echo "::error::gitleaks scan failed (exit $rc: 1 = possible secrets, 3 = files gitleaks cannot read, 4 = gitleaks error; see .github/scripts/gitleaks-scan.sh). Nothing was published."
             if [[ $rc -eq 1 && -s "$report" ]]; then
               jq -r --arg root "$SNAPSHOT/" '.[] | "\(.RuleID)\t\(.File | ltrimstr($root)):\(.StartLine)"' "$report"
             fi
