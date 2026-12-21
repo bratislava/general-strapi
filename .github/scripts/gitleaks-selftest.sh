@@ -27,6 +27,19 @@ rand() {
   LC_ALL=C tr -dc "$1" </dev/urandom 2>/dev/null | head -c "$2" || true
 }
 
+mixed() {
+  # mixed <groups>: random value of <groups>*4 chars that alternates letters
+  # and digits (e.g. "K3q7..."). gitleaks' generic rule drops a value that
+  # contains a stopword; every stopword has at least two adjacent letters (or
+  # is "000000"), so this shape can never match one. A fully random value made
+  # the test fail now and then.
+  local i out=""
+  for ((i = 0; i < $1; i++)); do
+    out+="$(rand 'A-Z' 1)$(rand '1-9' 1)$(rand 'a-z' 1)$(rand '1-9' 1)"
+  done
+  printf '%s' "$out"
+}
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -35,11 +48,11 @@ mkdir -p "$work/tree/gitleaks-canary"
 
 aws_id="AKIA$(rand 'A-Z2-7' 16)"
 printf 'aws_access_key_id = %s\n' "$aws_id" >"$work/tree/gitleaks-canary/aws.ini"
-printf 'password = "%s"\n' "$(rand 'A-Za-z0-9' 32)" >"$work/tree/gitleaks-canary/app.conf"
+printf 'password = "%s"\n' "$(mixed 8)" >"$work/tree/gitleaks-canary/app.conf"
 
 expected=2
 if [[ -f "$work/tree/.env.example" ]]; then
-  printf '\nJWT_SECRET=%s==\n' "$(rand 'A-Za-z0-9' 22)" >>"$work/tree/.env.example"
+  printf '\nJWT_SECRET=%s==\n' "$(mixed 6)" >>"$work/tree/.env.example"
   expected=3
 fi
 
