@@ -50,10 +50,17 @@ find "$out" -depth \
      -o \( -name '.env*' ! -name .env.example \) \) \
   -exec rm -rf {} +
 
-# 3. No symlinks.
+# 3. No symlinks, and no in-tree gitleaks files: gitleaks always honours a
+#    .gitleaksignore in the scanned tree, which would let release content
+#    switch off findings. Only the publisher's own config may allow anything.
 if [[ -n "$(find "$out" -type l -print -quit)" ]]; then
   echo "::error::Snapshot contains symlinks, refusing to publish:" >&2
   find "$out" -type l >&2
+  exit 1
+fi
+if [[ -n "$(find "$out" -iname '.gitleaks*' -print -quit)" ]]; then
+  echo "::error::Snapshot contains gitleaks files, refusing to publish:" >&2
+  find "$out" -iname '.gitleaks*' >&2
   exit 1
 fi
 

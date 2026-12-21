@@ -26,6 +26,10 @@ on:
 
 permissions: {}
 
+# One publish at a time. GitHub keeps at most one waiting run per group, so a
+# third tag pushed while one run is active and one is waiting cancels the
+# waiting run. Push prod* tags one at a time; a skipped release is refused
+# later as "not newer" and must be noticed by the mirror liveness check.
 concurrency:
   group: publish-mirror
   cancel-in-progress: false
@@ -37,6 +41,10 @@ env:
   GITLEAKS_VERSION: 8.30.1
   GITLEAKS_SHA256_LINUX_X64: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
   GITLEAKS_SHA256_LINUX_ARM64: e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
+  # Abort git HTTP transfers that stall (below 1 KB/s for 60 s) so a network
+  # hang fails the job and alerts Slack instead of waiting for the job timeout.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
 
 jobs:
   publish:
@@ -107,7 +115,7 @@ jobs:
           dir="$RUNNER_TEMP/gitleaks"
           mkdir -p "$dir"
           tarball="$dir/gitleaks.tar.gz"
-          curl -fsSL -o "$tarball" \
+          curl -fsSL --connect-timeout 20 --max-time 300 -o "$tarball" \
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${arch}.tar.gz"
           echo "${sha}  ${tarball}" | sha256sum -c -
           tar -xzf "$tarball" -C "$dir" gitleaks
@@ -128,12 +136,20 @@ jobs:
           set -euo pipefail
           tools/.github/scripts/gitleaks-selftest.sh "$GITLEAKS" tools/.github/gitleaks.toml "$SNAPSHOT"
 
+      # Only tools/.github/gitleaks.toml may allow a finding:
+      # --ignore-gitleaks-allow disables inline "gitleaks:allow" comments, the
+      # snapshot script refuses any in-tree .gitleaksignore, and gitleaks runs
+      # from an empty directory so no other .gitleaksignore is picked up.
       - name: gitleaks scan of the snapshot
         run: |
           set -euo pipefail
           report="$RUNNER_TEMP/gitleaks-report.json"
+          config="$GITHUB_WORKSPACE/tools/.github/gitleaks.toml"
+          empty="$(mktemp -d)"
+          cd "$empty"
           set +e
-          "$GITLEAKS" dir "$SNAPSHOT" --config tools/.github/gitleaks.toml \
+          "$GITLEAKS" dir "$SNAPSHOT" --config "$config" \
+            --ignore-gitleaks-allow --gitleaks-ignore-path "$empty" \
             --no-banner --redact --exit-code 1 \
             --report-format json --report-path "$report"
           rc=$?
@@ -186,17 +202,27 @@ jobs:
           fi
 
           bot_login="${APP_SLUG}[bot]"
-          bot_id="$(curl -fsSL -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/users/${APP_SLUG}%5Bbot%5D" | jq -er .id)"
+          # The header is read from stdin so the token stays out of argv.
+          bot_id="$(printf 'Authorization: Bearer %s\n' "$TOKEN" |
+            curl -fsSL --connect-timeout 20 --max-time 60 -H @- \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/users/${APP_SLUG}%5Bbot%5D" | jq -er .id)"
           bot_email="${bot_id}+${bot_login}@users.noreply.github.com"
 
           work="$RUNNER_TEMP/mirror"
-          if git ls-remote --exit-code --heads "$mirror_url" "$MIRROR_BRANCH" >/dev/null; then
+          set +e
+          git ls-remote --exit-code --heads "$mirror_url" "$MIRROR_BRANCH" >/dev/null
+          heads_rc=$?
+          set -e
+          if [[ $heads_rc -eq 0 ]]; then
             git clone --quiet --depth 1 --no-tags --branch "$MIRROR_BRANCH" "$mirror_url" "$work"
-          else
+          elif [[ $heads_rc -eq 2 ]]; then
             echo "Mirror has no $MIRROR_BRANCH branch yet, creating the first commit."
             git init --quiet -b "$MIRROR_BRANCH" "$work"
             git -C "$work" remote add origin "$mirror_url"
+          else
+            echo "::error::git ls-remote failed with exit $heads_rc"
+            exit 1
           fi
 
           find "$work" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
@@ -209,7 +235,9 @@ jobs:
               -c user.name="$bot_login" -c user.email="$bot_email" \
               "$@"
           }
-          g add --all
+          # --force: the work tree holds exactly the snapshot, so the snapshot's
+          # own .gitignore must not drop any file from the release.
+          g add --all --force
           g commit --quiet --allow-empty -m "Release $TAG"
           g tag "$TAG"
           g push --atomic origin "HEAD:refs/heads/$MIRROR_BRANCH" "refs/tags/$TAG:refs/tags/$TAG"
@@ -221,7 +249,7 @@ jobs:
           } >>"$GITHUB_STEP_SUMMARY"
 
       - name: Notify Slack on failure
-        if: failure()
+        if: failure() || cancelled()
         uses: slackapi/slack-github-action@91efab103c0de0a537f72a35f6b8cda0ee76bf0a # v2.1.1
         with:
           errors: true
@@ -230,5 +258,5 @@ jobs:
           payload: |
             {
               "channel": "C036AH93SPL",
-              "text": "❌ *Public mirror publish failed*\n\n• *Repository:* `${{ github.repository }}`\n• *Mirror:* `${{ env.MIRROR_OWNER }}/${{ env.MIRROR_REPO }}`\n• *Tag:* `${{ steps.tag.outputs.tag || 'unknown' }}`\n• *Run:* <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View run>\n\nNothing was published, or the push was rejected. Check the run log."
+              "text": "❌ *Public mirror publish failed*\n\n• *Repository:* `${{ github.repository }}`\n• *Mirror:* `${{ env.MIRROR_OWNER }}/${{ env.MIRROR_REPO }}`\n• *Tag:* `${{ steps.tag.outputs.tag || 'unknown' }}`\n• *Run:* <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View run>\n\nThe run failed, timed out or was cancelled. Check the run log to see whether the release reached the mirror."
             }
