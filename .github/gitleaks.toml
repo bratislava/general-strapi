@@ -9,8 +9,8 @@
 #   a. Its `paths` list is removed. Upstream skips whole files there
 #      (package-lock.json and other lockfiles, node_modules/, images, any
 #      path containing "gitleaks.toml", ...), but the mirror publishes every
-#      file, so every text file must be scanned. Files gitleaks cannot read
-#      at all (archives, PDFs, other binaries) are refused by
+#      file, so every text file must be scanned. Files gitleaks cannot scan
+#      (archives, PDFs, other binaries, UTF-16 text) are refused by
 #      .github/scripts/gitleaks-scan.sh.
 #   b. Upstream's regex `(?i)^true|false|null$` is unanchored alternation: it
 #      drops any secret that starts with "true", contains "false" or ends with
@@ -29,7 +29,11 @@
 #      the true/false/null regex (change b) if upstream still has it.
 #   4. Put this header and `title` on top, and the repo sections (from the
 #      `# --- general-strapi` marker on) at the end.
-#   5. Re-run the baseline scan and the self-test.
+#   5. Re-check the skip messages matched in .github/scripts/gitleaks-scan.sh
+#      against the new release's sources/file.go, sources/files.go and
+#      detect/detect.go; the gate refuses unscannable files only by matching
+#      that log text.
+#   6. Re-run the baseline scan and the self-test.
 #
 # Baseline rule: everything published from each repo's latest prod* tag when
 # the repo joined the mirror was reviewed and accepted. Repo allowlist entries

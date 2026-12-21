@@ -17,9 +17,10 @@
 #   - a fake AWS key in node_modules/.../gitleaks.toml and, when present, at
 #     the end of package-lock.json (aws-access-token); upstream gitleaks skips
 #     these paths, and the mirror config must not
-# Then, in a separate tree, a fake key in a file with a PDF header must make
-# the scan refuse the tree (exit 3), because gitleaks skips such files. The
-# file name contains "finding=" so a log filter can't hide the skip either.
+# Then, in a separate tree, three files with a fake key that gitleaks cannot
+# scan must make the scan refuse the tree (exit 3), each one named in the
+# output: a file with a PDF header (named "finding=..." so a log filter can't
+# hide the skip), a text file whose name contains ".tar", and UTF-16 text.
 #
 # Both checks call gitleaks-scan.sh, the same script the publish step uses.
 set -euo pipefail
@@ -69,7 +70,7 @@ printf 'aws_access_key_id = "%s"\n' "AKIA$(rand 'A-Z2-7' 16)" \
 expected=4
 has_env=0
 if [[ -f "$work/tree/.env.example" ]]; then
-  printf '\nJWT_SECRET=%s==\n' "$(mixed 6)" >>"$work/tree/.env.example"
+  printf '\nJWT_SECRET=%s==\n' "$(mixed 8)" >>"$work/tree/.env.example"
   has_env=1
   expected=$((expected + 1))
 fi
@@ -119,14 +120,21 @@ fi
 
 mkdir -p "$work/binary"
 printf '%%PDF-1.4\naws_access_key_id = %s\n' "AKIA$(rand 'A-Z2-7' 16)" >"$work/binary/finding=doc.pdf"
+printf 'aws_access_key_id = %s\n' "AKIA$(rand 'A-Z2-7' 16)" >"$work/binary/notes.tar.txt"
+line="aws_access_key_id = AKIA$(rand 'A-Z2-7' 16)"
+for ((i = 0; i < ${#line}; i++)); do printf '%s\0' "${line:i:1}"; done >"$work/binary/utf16le.txt"
 set +e
 "$scan" "$gitleaks" "$config" "$work/binary" "$work/binary-report.json" 2>"$work/binary.err"
 rc=$?
 set -e
-if [[ $rc -ne 3 ]]; then
+missing=""
+for name in finding=doc.pdf notes.tar.txt utf16le.txt; do
+  grep -qF "$name" "$work/binary.err" || missing+=" $name"
+done
+if [[ $rc -ne 3 || -n "$missing" ]]; then
   cat "$work/binary.err" >&2
-  echo "::error::self-test: a file gitleaks cannot read was not refused (exit $rc, expected 3)" >&2
+  echo "::error::self-test: unscannable files not refused (exit $rc, expected 3; not named:${missing:- none})" >&2
   exit 1
 fi
 
-echo "gitleaks self-test passed: all $expected planted canaries detected, unscannable file refused"
+echo "gitleaks self-test passed: all $expected planted canaries detected, 3 unscannable files refused"
