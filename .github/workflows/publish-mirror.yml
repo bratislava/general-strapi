@@ -6,7 +6,8 @@
 # - workflow_dispatch(tag) publishes a tag that predates this workflow.
 #
 # The mirror never receives history, this repo's .github, .vscode, .env* files
-# (except .env.example), CLAUDE.md/AGENTS.md or .conductor. A gitleaks scan
+# (except .env.example), agent files (CLAUDE*.md, AGENTS*.md, .claude/) or
+# .conductor. A gitleaks scan
 # of the exact tree being published must pass first. See
 # .github/scripts/build-mirror-snapshot.sh for the filtering rules.
 #
@@ -28,8 +29,10 @@ permissions: {}
 
 # One publish at a time. GitHub keeps at most one waiting run per group, so a
 # third tag pushed while one run is active and one is waiting cancels the
-# waiting run. Push prod* tags one at a time; a skipped release is refused
-# later as "not newer" and must be noticed by the mirror liveness check.
+# waiting run, with no Slack alert. Push prod* tags one at a time. A skipped
+# release is refused later as "not newer"; nothing detects it automatically
+# yet (compare the mirror's tags with `git tag -l 'prod*'`; a liveness check
+# in bratislava/public-mirror-control is planned).
 concurrency:
   group: publish-mirror
   cancel-in-progress: false
@@ -140,6 +143,7 @@ jobs:
       # --ignore-gitleaks-allow disables inline "gitleaks:allow" comments, the
       # snapshot script refuses any in-tree .gitleaksignore, and gitleaks runs
       # from an empty directory so no other .gitleaksignore is picked up.
+      # Keep these flags identical to .github/scripts/gitleaks-selftest.sh.
       - name: gitleaks scan of the snapshot
         run: |
           set -euo pipefail

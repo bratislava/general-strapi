@@ -9,10 +9,11 @@
 # Steps:
 #   1. git archive <tag> into <out-dir> (must not exist yet)
 #   2. drop paths that must never be published (at any depth):
-#      .github/, .vscode/, .conductor/, .env* except .env.example,
-#      CLAUDE.md, AGENTS.md
+#      .github/, .vscode/, .conductor/, .claude/, .env* except .env.example,
+#      CLAUDE*.md and AGENTS*.md (case-insensitive)
 #   3. refuse symlinks (nothing in the repo uses them; a link could point
-#      outside the snapshot)
+#      outside the snapshot) and any .gitleaks* file (gitleaks always honours
+#      a .gitleaksignore in the scanned tree)
 #   4. require EUPL-1.2 in every root LICENSE* file (at least one must exist)
 #   5. inject .github/ISSUE_TEMPLATE.md and a README footer
 set -euo pipefail
@@ -45,8 +46,8 @@ git archive --format=tar "refs/tags/${tag}^{tree}" | tar -x -C "$out"
 
 # 2. Exclusions (any depth).
 find "$out" -depth \
-  \( -name .github -o -name .vscode -o -name .conductor \
-     -o -name CLAUDE.md -o -name AGENTS.md \
+  \( -name .github -o -name .vscode -o -name .conductor -o -name .claude \
+     -o -iname 'CLAUDE*.md' -o -iname 'AGENTS*.md' \
      -o \( -name '.env*' ! -name .env.example \) \) \
   -exec rm -rf {} +
 

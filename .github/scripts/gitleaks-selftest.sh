@@ -13,8 +13,13 @@
 #                                                      (generic-api-key)
 #   - a fake AWS key on a line marked "gitleaks:allow" (aws-access-token);
 #     inline allow comments must never suppress a finding
+#   - a fake AWS key in node_modules/.../gitleaks.toml and, when present, at
+#     the end of package-lock.json (aws-access-token); upstream gitleaks skips
+#     these paths, and the mirror config must not
 #
-# gitleaks runs with the same flags as the real scan in publish-mirror.yml.
+# Keep these gitleaks flags identical to the "gitleaks scan of the snapshot"
+# step in publish-mirror.yml: --config, --ignore-gitleaks-allow,
+# --gitleaks-ignore-path <empty dir>, run from that empty dir, --redact.
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
@@ -55,11 +60,22 @@ printf 'aws_access_key_id = %s\n' "$aws_id" >"$work/tree/gitleaks-canary/aws.ini
 printf 'password = "%s"\n' "$(mixed 8)" >"$work/tree/gitleaks-canary/app.conf"
 printf 'aws_access_key_id = %s # gitleaks:allow\n' "AKIA$(rand 'A-Z2-7' 16)" \
   >"$work/tree/gitleaks-canary/inline-allow.ini"
+mkdir -p "$work/tree/gitleaks-canary/node_modules/pkg"
+printf 'aws_access_key_id = "%s"\n' "AKIA$(rand 'A-Z2-7' 16)" \
+  >"$work/tree/gitleaks-canary/node_modules/pkg/gitleaks.toml"
 
-expected=3
+expected=4
+has_env=0
 if [[ -f "$work/tree/.env.example" ]]; then
   printf '\nJWT_SECRET=%s==\n' "$(mixed 6)" >>"$work/tree/.env.example"
-  expected=4
+  has_env=1
+  expected=$((expected + 1))
+fi
+has_lock=0
+if [[ -f "$work/tree/package-lock.json" ]]; then
+  printf '\n{"aws_access_key_id": "%s"}\n' "AKIA$(rand 'A-Z2-7' 16)" >>"$work/tree/package-lock.json"
+  has_lock=1
+  expected=$((expected + 1))
 fi
 
 mkdir "$work/empty"
@@ -83,13 +99,19 @@ found_aws=$(jq '[.[] | select(.RuleID == "aws-access-token" and (.File | endswit
 found_pw=$(jq '[.[] | select(.RuleID == "generic-api-key" and (.File | endswith("gitleaks-canary/app.conf")))] | length' "$work/report.json")
 found_inline=$(jq '[.[] | select(.RuleID == "aws-access-token" and (.File | endswith("gitleaks-canary/inline-allow.ini")))] | length' "$work/report.json")
 found_env=$(jq '[.[] | select(.File | endswith(".env.example"))] | length' "$work/report.json")
+found_skip=$(jq '[.[] | select(.RuleID == "aws-access-token" and (.File | endswith("node_modules/pkg/gitleaks.toml")))] | length' "$work/report.json")
+found_lock=$(jq '[.[] | select(.RuleID == "aws-access-token" and (.File | endswith("/package-lock.json")))] | length' "$work/report.json")
 
 ok=0
 [[ $found_aws -ge 1 ]] && ok=$((ok + 1)) || echo "::error::self-test: planted AWS key not detected" >&2
 [[ $found_pw -ge 1 ]] && ok=$((ok + 1)) || echo "::error::self-test: planted password not detected" >&2
 [[ $found_inline -ge 1 ]] && ok=$((ok + 1)) || echo "::error::self-test: a gitleaks:allow comment suppressed a finding" >&2
-if [[ $expected -eq 4 ]]; then
+[[ $found_skip -ge 1 ]] && ok=$((ok + 1)) || echo "::error::self-test: key in node_modules/.../gitleaks.toml not detected (path allowlist is back)" >&2
+if [[ $has_env -eq 1 ]]; then
   [[ $found_env -ge 1 ]] && ok=$((ok + 1)) || echo "::error::self-test: new secret in .env.example not detected (allowlist too broad)" >&2
+fi
+if [[ $has_lock -eq 1 ]]; then
+  [[ $found_lock -ge 1 ]] && ok=$((ok + 1)) || echo "::error::self-test: key in package-lock.json not detected (path allowlist is back)" >&2
 fi
 
 if [[ $ok -ne $expected ]]; then
