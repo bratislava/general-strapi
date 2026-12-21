@@ -31,7 +31,7 @@
 #      `# --- general-strapi` marker on) at the end.
 #   5. Re-check the skip messages matched in .github/scripts/gitleaks-scan.sh
 #      against the new release's sources/file.go, sources/files.go and
-#      detect/detect.go; the gate refuses unscannable files only by matching
+#      detect/detect.go; the gate detects gitleaks' own skips only by matching
 #      that log text.
 #   6. Re-run the baseline scan and the self-test.
 #

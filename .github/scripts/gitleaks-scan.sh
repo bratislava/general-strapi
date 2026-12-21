@@ -19,10 +19,12 @@
 #          not help: such text files are then read as 0 bytes or fail to
 #          decompress.
 #        - gitleaks skips unreadable files and symlinks.
-#        - this script refuses files that start with a UTF-16/UTF-32
-#          byte-order mark or contain a NUL byte (gitleaks scans them but
-#          its patterns cannot match UTF-16/32 text), except images.
-#      Images (.ico/.png/.jpg/.gif/.webp/.bmp/.svg) are scanned and are fine.
+#        - this script refuses unreadable files, and files that start with a
+#          UTF-16/UTF-32 byte-order mark or contain a NUL byte (gitleaks
+#          scans them but its patterns cannot match UTF-16/32 text). Only
+#          PNG, JPEG, GIF, ICO/CUR, BMP and WebP files may contain NUL bytes;
+#          other images (TIFF, AVIF, ...), video and audio are refused.
+#      SVG and the image types above are scanned and are fine.
 #      To recover: remove or rename the file on master (or extend this gate),
 #      then publish the tag with workflow_dispatch while it is still newer
 #      than the mirror's latest tag.
@@ -37,8 +39,8 @@
 #     refuses such files.)
 #
 # gitleaks logs every skip, but some (archives, binary files, symlinks) only
-# at debug/trace level, so it runs at trace level. Trace lines can contain secret values (allowlisted findings, decoded
-# segments), so log lines are matched only on their message (right after the
+# at debug/trace level, so it runs at trace level. Trace lines can contain
+# secret values (allowlisted findings, decoded segments), so log lines are matched only on their message (right after the
 # time and level), and only the level, the message and the path=/error=
 # fields are ever printed.
 set -euo pipefail
@@ -61,17 +63,21 @@ trap 'rm -rf "$empty" "$trace" "$trace.raw"' EXIT
 # gitleaks matches bytes, so UTF-16/UTF-32 text (a NUL byte next to every
 # ASCII character) never matches, and gitleaks does not report it as skipped.
 # Refuse such files: a UTF-16/32 byte-order mark, or any NUL byte in a file
-# that does not start with an image signature (PNG, JPEG, GIF, ICO/CUR, BMP,
-# WebP).
+# that does not start with an image signature (PNG, JPEG, GIF, ICO/CUR, BMP
+# with zero reserved bytes, WebP).
 unreadable=""
 while IFS= read -r -d '' f; do
+  if [[ ! -r $f ]]; then
+    unreadable+="unreadable file path=${f#"$dir"/}"$'\n'
+    continue
+  fi
   magic="$(head -c 12 "$f" | od -An -tx1 | tr -d ' \n')"
   case "$magic" in
-    89504e47* | ffd8ff* | 47494638* | 00000100* | 00000200* | 424d* | 52494646????????57454250*) continue ;;
+    89504e47* | ffd8ff* | 47494638* | 00000100* | 00000200* | 424d????????00000000* | 52494646????????57454250*) continue ;;
   esac
   if [[ $magic == fffe* || $magic == feff* || $magic == 0000feff* ]] ||
     [[ $(LC_ALL=C tr -d '\000' <"$f" | wc -c) -ne $(wc -c <"$f") ]]; then
-    unreadable+="UTF-16/32 text or NUL bytes path=${f#"$dir"/}"$'\n'
+    unreadable+="NUL bytes or UTF-16/32 byte-order mark (UTF-16/32 text, or a binary type not on the image list) path=${f#"$dir"/}"$'\n'
   fi
 done < <(find "$dir" -type f -print0)
 
@@ -120,7 +126,7 @@ fi
 # (harmless) and "skipping finding: ..." (an allowlisted finding).
 skipped="$(printf '%s%s' "$unreadable" "$(safe_lines 'skipping( (archive|unknown archive|binary file|file:|directory|symlink)| error=|$)')")"
 if [[ -n "$skipped" ]]; then
-  echo "::error::gitleaks could not scan some files, refusing to publish:" >&2
+  echo "::error::some files cannot be scanned, refusing to publish:" >&2
   printf '%s\n' "$skipped" >&2
   exit 3
 fi
