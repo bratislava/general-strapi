@@ -1,4 +1,4 @@
-FROM node:26-alpine AS base
+FROM node:26.15-alpine AS base
 
 FROM base AS build-base
 # vips-dev/build-base only needed if sharp or better-sqlite3 fall back to a source build
