@@ -1,0 +1,37 @@
+# gitleaks config for the public release mirror publisher.
+#
+# Canonical copy: bratislava/public-mirror-control/gitleaks.toml.
+# This file is a byte-identical vendored copy (the publish workflow cannot
+# read the private control repo). Change both together.
+#
+# Baseline rule: everything published from each repo's latest prod* tag when
+# the repo joined the mirror was reviewed and accepted. Allowlist entries are
+# as narrow as possible: a path AND an exact-line regex, scoped to the rule
+# that fired. Never allowlist whole files or whole rules.
+
+title = "bratislava public mirror"
+
+[extend]
+useDefault = true
+
+# --- general-strapi (baseline prod3.0.1 / prod3.0.2, 2026-12-21) -------------
+# .env.example ships fixed local-development values for Strapi's salts and
+# secrets. They are not used by any deployed environment. gitleaks also
+# base64-decodes two of them and reports the decoded value separately, so both
+# forms are listed. regexTarget is "match" because `gitleaks dir` has no line
+# context.
+[[allowlists]]
+description = "general-strapi: local-dev placeholder values in .env.example"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|/)\.env\.example$''']
+regexTarget = "match"
+regexes = [
+  '''^API_TOKEN_SALT=ilrHJDUcrKxGMpxyBh32VA==$''',
+  '''^ADMIN_JWT_SECRET=odOY9wudFDnl//bE\+nVWAQ==$''',
+  '''^JWT_SECRET=U4RUqp1ohkwtt6gRopMtdg==$''',
+  '''^TRANSFER_TOKEN_SALT=Zm9vYmFyYmF6cXV4MTIzNA==$''',
+  '''^ENCRYPTION_KEY=cmVoZWFyc2FsLWVuY3J5cHRpb24ta2V5LTAwMQ==$''',
+  '''^TRANSFER_TOKEN_SALT=foobarbazqux1234$''',
+  '''^ENCRYPTION_KEY=rehearsal-encryption-key-001$''',
+]

@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Negative test for the gitleaks allowlist: planted fake secrets must still be
+# found, so the allowlist can never silently become too broad.
+#
+# Usage: gitleaks-selftest.sh <gitleaks-binary> <config> <snapshot-dir>
+#
+# Copies the snapshot to a temp dir, plants canaries generated at runtime
+# (nothing secret-looking is stored in the repo), and requires gitleaks to
+# report every one of them:
+#   - a fake AWS access key id in a new file           (aws-access-token)
+#   - a random password= assignment in a new file      (generic-api-key)
+#   - a new random value for an allowlisted key in .env.example
+#                                                      (generic-api-key)
+set -euo pipefail
+
+if [[ $# -ne 3 ]]; then
+  echo "usage: $0 <gitleaks-binary> <config> <snapshot-dir>" >&2
+  exit 2
+fi
+
+gitleaks="$1"
+config="$2"
+snapshot="$3"
+
+rand() {
+  # rand <charset> <length>
+  LC_ALL=C tr -dc "$1" </dev/urandom 2>/dev/null | head -c "$2" || true
+}
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+cp -R "$snapshot" "$work/tree"
+mkdir -p "$work/tree/gitleaks-canary"
+
+aws_id="AKIA$(rand 'A-Z2-7' 16)"
+printf 'aws_access_key_id = %s\n' "$aws_id" >"$work/tree/gitleaks-canary/aws.ini"
+printf 'password = "%s"\n' "$(rand 'A-Za-z0-9' 32)" >"$work/tree/gitleaks-canary/app.conf"
+
+expected=2
+if [[ -f "$work/tree/.env.example" ]]; then
+  printf '\nJWT_SECRET=%s==\n' "$(rand 'A-Za-z0-9' 22)" >>"$work/tree/.env.example"
+  expected=3
+fi
+
+set +e
+"$gitleaks" dir "$work/tree" --config "$config" --no-banner --redact \
+  --log-level error --report-format json --report-path "$work/report.json"
+rc=$?
+set -e
+
+if [[ $rc -ne 1 ]]; then
+  echo "::error::gitleaks self-test: expected exit 1 (leaks found), got $rc" >&2
+  exit 1
+fi
+
+found_aws=$(jq '[.[] | select(.RuleID == "aws-access-token" and (.File | endswith("gitleaks-canary/aws.ini")))] | length' "$work/report.json")
+found_pw=$(jq '[.[] | select(.RuleID == "generic-api-key" and (.File | endswith("gitleaks-canary/app.conf")))] | length' "$work/report.json")
+found_env=$(jq '[.[] | select(.File | endswith(".env.example"))] | length' "$work/report.json")
+
+ok=0
+[[ $found_aws -ge 1 ]] && ok=$((ok + 1)) || echo "::error::self-test: planted AWS key not detected" >&2
+[[ $found_pw -ge 1 ]] && ok=$((ok + 1)) || echo "::error::self-test: planted password not detected" >&2
+if [[ $expected -eq 3 ]]; then
+  [[ $found_env -ge 1 ]] && ok=$((ok + 1)) || echo "::error::self-test: new secret in .env.example not detected (allowlist too broad)" >&2
+fi
+
+if [[ $ok -ne $expected ]]; then
+  exit 1
+fi
+echo "gitleaks self-test passed: all $expected planted canaries detected"
