@@ -1,0 +1,262 @@
+# Publishes each prod* release to the public, read-only mirror
+# bratislava/public-general-strapi as a single commit authored by the
+# bratislava-mirror-publisher GitHub App.
+#
+# - push of a prod* tag publishes that tag (the normal path).
+# - workflow_dispatch(tag) publishes a tag that predates this workflow.
+#
+# The mirror never receives history, this repo's .github, .vscode, .env* files
+# (except .env.example), agent files (CLAUDE*.md, AGENTS*.md, .claude/) or
+# .conductor. A gitleaks scan of the exact tree being published must pass
+# first. See .github/scripts/build-mirror-snapshot.sh for the filtering rules
+# and .github/scripts/gitleaks-scan.sh for what the scan refuses.
+#
+# Runs independently of deploy.yml; it never gates a deployment.
+name: Publish public mirror
+
+on:
+  push:
+    tags:
+      - "prod*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "prod* tag to publish (must be newer than the mirror's latest tag)"
+        required: true
+        type: string
+
+permissions: {}
+
+# One publish at a time. GitHub keeps at most one waiting run per group, so a
+# third tag pushed while one run is active and one is waiting cancels the
+# waiting run, with no Slack alert. Push prod* tags one at a time. A skipped
+# release is refused later as "not newer"; nothing detects it automatically
+# yet (compare the mirror's tags with `git tag -l 'prod*'`; a liveness check
+# in bratislava/public-mirror-control is planned).
+concurrency:
+  group: publish-mirror
+  cancel-in-progress: false
+
+env:
+  MIRROR_OWNER: bratislava
+  MIRROR_REPO: public-general-strapi
+  MIRROR_BRANCH: master
+  # When bumping GITLEAKS_VERSION, regenerate .github/gitleaks.toml (and its
+  # canonical copy in bratislava/public-mirror-control) from the same
+  # version's default config, as described in its header (this includes
+  # re-checking the skip messages gitleaks-scan.sh matches).
+  GITLEAKS_VERSION: 8.30.1
+  GITLEAKS_SHA256_LINUX_X64: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  GITLEAKS_SHA256_LINUX_ARM64: e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
+  # Abort git HTTP transfers that stall (below 1 KB/s for 60 s) so a network
+  # hang fails the job and alerts Slack instead of waiting for the job timeout.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+
+jobs:
+  publish:
+    name: Publish to public mirror
+    if: github.repository == 'bratislava/general-strapi'
+    runs-on: bratislava
+    # Holds MIRROR_PUBLISHER_APP_ID / MIRROR_PUBLISHER_PRIVATE_KEY. Deployment
+    # refs are limited to master (dispatch) and prod* tags.
+    environment: public-mirror
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Resolve tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            tag="$INPUT_TAG"
+          elif [[ "$REF_TYPE" == "tag" ]]; then
+            tag="$REF_NAME"
+          else
+            echo "::error::Unsupported trigger: $EVENT_NAME on a $REF_TYPE"
+            exit 1
+          fi
+          if [[ ! "$tag" =~ ^prod[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Invalid tag: must match ^prod[0-9A-Za-z._-]+\$"
+            exit 1
+          fi
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+          echo "Publishing $tag to $MIRROR_OWNER/$MIRROR_REPO"
+
+      - name: Check required tools
+        run: |
+          set -euo pipefail
+          for cmd in git curl jq tar sha256sum base64; do
+            command -v "$cmd" >/dev/null || { echo "::error::$cmd is not installed on the runner"; exit 1; }
+          done
+
+      # Scripts and gitleaks config come from the commit the run started from
+      # (master or a prod* tag for dispatch, the tag itself for a tag push).
+      - name: Checkout workflow scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tools
+          persist-credentials: false
+
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          path: src
+          persist-credentials: false
+
+      - name: Install gitleaks
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) arch=x64; sha="$GITLEAKS_SHA256_LINUX_X64" ;;
+            aarch64 | arm64) arch=arm64; sha="$GITLEAKS_SHA256_LINUX_ARM64" ;;
+            *) echo "::error::Unsupported runner architecture $(uname -m)"; exit 1 ;;
+          esac
+          dir="$RUNNER_TEMP/gitleaks"
+          mkdir -p "$dir"
+          tarball="$dir/gitleaks.tar.gz"
+          curl -fsSL --connect-timeout 20 --max-time 300 -o "$tarball" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${arch}.tar.gz"
+          echo "${sha}  ${tarball}" | sha256sum -c -
+          tar -xzf "$tarball" -C "$dir" gitleaks
+          "$dir/gitleaks" version
+          echo "GITLEAKS=$dir/gitleaks" >>"$GITHUB_ENV"
+
+      - name: Build filtered snapshot
+        working-directory: src
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          echo "SNAPSHOT=$RUNNER_TEMP/snapshot" >>"$GITHUB_ENV"
+          "$GITHUB_WORKSPACE/tools/.github/scripts/build-mirror-snapshot.sh" "$TAG" "$RUNNER_TEMP/snapshot"
+
+      - name: gitleaks self-test (planted canaries must be found)
+        run: |
+          set -euo pipefail
+          tools/.github/scripts/gitleaks-selftest.sh "$GITLEAKS" tools/.github/gitleaks.toml "$SNAPSHOT"
+
+      # gitleaks-scan.sh is the only gitleaks invocation (the self-test uses it
+      # too). Only tools/.github/gitleaks.toml may allow a finding, and any file
+      # gitleaks cannot read (archive, binary document) fails the scan.
+      - name: gitleaks scan of the snapshot
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/gitleaks-report.json"
+          set +e
+          tools/.github/scripts/gitleaks-scan.sh "$GITLEAKS" tools/.github/gitleaks.toml "$SNAPSHOT" "$report"
+          rc=$?
+          set -e
+          if [[ $rc -ne 0 ]]; then
+            echo "::error::gitleaks scan failed (exit $rc: 1 = possible secrets, 3 = files gitleaks cannot read, 4 = gitleaks error; see .github/scripts/gitleaks-scan.sh). Nothing was published."
+            if [[ $rc -eq 1 && -s "$report" ]]; then
+              jq -r --arg root "$SNAPSHOT/" '.[] | "\(.RuleID)\t\(.File | ltrimstr($root)):\(.StartLine)"' "$report"
+            fi
+            exit 1
+          fi
+
+      - name: Create mirror token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.MIRROR_PUBLISHER_APP_ID }}
+          private-key: ${{ secrets.MIRROR_PUBLISHER_PRIVATE_KEY }}
+          owner: ${{ env.MIRROR_OWNER }}
+          repositories: ${{ env.MIRROR_REPO }}
+          permission-contents: write
+
+      - name: Commit and push to the mirror
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+
+          mirror_url="https://github.com/${MIRROR_OWNER}/${MIRROR_REPO}.git"
+          basic="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::$basic"
+          # Pass the credential through the environment, not argv or the URL.
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          export GIT_TERMINAL_PROMPT=0
+
+          remote_tags="$(git ls-remote --tags --refs "$mirror_url" | sed 's|.*refs/tags/||')"
+          if grep -qxF "$TAG" <<<"$remote_tags"; then
+            echo "::notice::$TAG is already on the mirror, nothing to do."
+            echo "Mirror already has \`$TAG\`, nothing published." >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          latest="$(grep '^prod' <<<"$remote_tags" | sort -V | tail -n 1 || true)"
+          if [[ -n "$latest" ]] && [[ "$(printf '%s\n%s\n' "$latest" "$TAG" | sort -V | tail -n 1)" != "$TAG" ]]; then
+            echo "::error::$TAG is not newer than the mirror's latest tag $latest. Refusing to publish an older release on top."
+            exit 1
+          fi
+
+          bot_login="${APP_SLUG}[bot]"
+          # The header is read from stdin so the token stays out of argv.
+          bot_id="$(printf 'Authorization: Bearer %s\n' "$TOKEN" |
+            curl -fsSL --connect-timeout 20 --max-time 60 -H @- \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/users/${APP_SLUG}%5Bbot%5D" | jq -er .id)"
+          bot_email="${bot_id}+${bot_login}@users.noreply.github.com"
+
+          work="$RUNNER_TEMP/mirror"
+          set +e
+          git ls-remote --exit-code --heads "$mirror_url" "$MIRROR_BRANCH" >/dev/null
+          heads_rc=$?
+          set -e
+          if [[ $heads_rc -eq 0 ]]; then
+            git clone --quiet --depth 1 --no-tags --branch "$MIRROR_BRANCH" "$mirror_url" "$work"
+          elif [[ $heads_rc -eq 2 ]]; then
+            echo "Mirror has no $MIRROR_BRANCH branch yet, creating the first commit."
+            git init --quiet -b "$MIRROR_BRANCH" "$work"
+            git -C "$work" remote add origin "$mirror_url"
+          else
+            echo "::error::git ls-remote failed with exit $heads_rc"
+            exit 1
+          fi
+
+          find "$work" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -a "$SNAPSHOT/." "$work/"
+
+          g() {
+            git -C "$work" \
+              -c core.hooksPath=/dev/null -c core.autocrlf=false \
+              -c commit.gpgsign=false -c tag.gpgsign=false \
+              -c user.name="$bot_login" -c user.email="$bot_email" \
+              "$@"
+          }
+          # --force: the work tree holds exactly the snapshot, so the snapshot's
+          # own .gitignore must not drop any file from the release.
+          g add --all --force
+          g commit --quiet --allow-empty -m "Release $TAG"
+          g tag "$TAG"
+          g push --atomic origin "HEAD:refs/heads/$MIRROR_BRANCH" "refs/tags/$TAG:refs/tags/$TAG"
+
+          sha="$(g rev-parse HEAD)"
+          {
+            echo "## Published \`$TAG\` to the public mirror"
+            echo "https://github.com/${MIRROR_OWNER}/${MIRROR_REPO}/commit/${sha}"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Notify Slack on failure
+        if: failure() || cancelled()
+        uses: slackapi/slack-github-action@91efab103c0de0a537f72a35f6b8cda0ee76bf0a # v2.1.1
+        with:
+          errors: true
+          method: chat.postMessage
+          token: ${{ secrets.SLACK_BOT_TOKEN }}
+          payload: |
+            {
+              "channel": "C036AH93SPL",
+              "text": "❌ *Public mirror publish failed*\n\n• *Repository:* `${{ github.repository }}`\n• *Mirror:* `${{ env.MIRROR_OWNER }}/${{ env.MIRROR_REPO }}`\n• *Tag:* `${{ steps.tag.outputs.tag || 'unknown' }}`\n• *Run:* <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View run>\n\nThe run failed, timed out or was cancelled. Check the run log to see whether the release reached the mirror."
+            }
