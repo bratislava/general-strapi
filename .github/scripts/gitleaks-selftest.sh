@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Negative test for the gitleaks allowlist: planted fake secrets must still be
-# found, so the allowlist can never silently become too broad.
+# Negative test for the gitleaks gate: planted fake secrets must still be
+# found, so the allowlist can never silently become too broad, and a file
+# gitleaks cannot read must be refused.
 #
 # Usage: gitleaks-selftest.sh <gitleaks-binary> <config> <snapshot-dir>
 #
@@ -16,10 +17,10 @@
 #   - a fake AWS key in node_modules/.../gitleaks.toml and, when present, at
 #     the end of package-lock.json (aws-access-token); upstream gitleaks skips
 #     these paths, and the mirror config must not
+# Then, in a separate tree, a fake key in a file with a PDF header must make
+# the scan refuse the tree (exit 3), because gitleaks skips such files.
 #
-# Keep these gitleaks flags identical to the "gitleaks scan of the snapshot"
-# step in publish-mirror.yml: --config, --ignore-gitleaks-allow,
-# --gitleaks-ignore-path <empty dir>, run from that empty dir, --redact.
+# Both checks call gitleaks-scan.sh, the same script the publish step uses.
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
@@ -78,15 +79,9 @@ if [[ -f "$work/tree/package-lock.json" ]]; then
   expected=$((expected + 1))
 fi
 
-mkdir "$work/empty"
+scan="$(dirname "$0")/gitleaks-scan.sh"
 set +e
-(
-  cd "$work/empty" &&
-    "$gitleaks" dir "$work/tree" --config "$config" \
-      --ignore-gitleaks-allow --gitleaks-ignore-path "$work/empty" \
-      --no-banner --redact --log-level error \
-      --report-format json --report-path "$work/report.json"
-)
+"$scan" "$gitleaks" "$config" "$work/tree" "$work/report.json" 2>"$work/scan.err"
 rc=$?
 set -e
 
@@ -117,4 +112,16 @@ fi
 if [[ $ok -ne $expected ]]; then
   exit 1
 fi
-echo "gitleaks self-test passed: all $expected planted canaries detected"
+
+mkdir -p "$work/binary"
+printf '%%PDF-1.4\naws_access_key_id = %s\n' "AKIA$(rand 'A-Z2-7' 16)" >"$work/binary/doc.pdf"
+set +e
+"$scan" "$gitleaks" "$config" "$work/binary" "$work/binary-report.json" 2>/dev/null
+rc=$?
+set -e
+if [[ $rc -ne 3 ]]; then
+  echo "::error::self-test: a file gitleaks cannot read was not refused (exit $rc, expected 3)" >&2
+  exit 1
+fi
+
+echo "gitleaks self-test passed: all $expected planted canaries detected, unscannable file refused"
